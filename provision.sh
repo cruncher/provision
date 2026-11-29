@@ -109,6 +109,13 @@ curl -s -o /etc/letsencrypt/renewal-hooks/post/nginx-reload.sh \
   https://gist.githubusercontent.com/justinhartman/79c527076ce7cc740423eb92b5600d52/raw/5709ad0ff74d713b3ab26c6b7c8999f98838ff0a/01_nginx-reload-post-hook.sh 
 chmod a+x /etc/letsencrypt/renewal-hooks/post/nginx-reload.sh
 
+## Needrestart: restart daemons 
+mkdir -p /etc/needrestart/conf.d
+cat > /etc/needrestart/conf.d/apt-dater.conf <<'EO_CONF'
+$nrconf{restart} = 'a';
+$nrconf{kernelhints} = -1;
+EO_CONF
+
 ## VIMRC ##
 cat > vimrc <<EO_CONF
 runtime! debian.vim
