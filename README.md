@@ -11,6 +11,6 @@ Usage (as root, on a fresh image):
 
     curl -fsSL https://raw.githubusercontent.com/cruncher/provision/trixie/provision.sh | bash
 
-Answer the prompts, or set `YN_SOURCES=y` and `YN_SWAP=y` to run unattended.
-The run aborts on the first failed step; progress goes to `/var/log/provision.log`.
+Answer the prompts, or set `YN_SOURCES=y`, `YN_SWAP=y` and `SWAP_GB=<size>` to run
+unattended. The run aborts on the first failed step; progress goes to `/var/log/provision.log`.
 

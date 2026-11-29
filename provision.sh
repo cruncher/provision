@@ -2,8 +2,8 @@
 #
 # Provision a bare Debian trixie host. Run as root, once, on a fresh image.
 #
-#   ./provision.sh                              # interactive
-#   YN_SOURCES=y YN_SWAP=y ./provision.sh       # non-interactive
+#   ./provision.sh                                     # interactive
+#   YN_SOURCES=y YN_SWAP=y SWAP_GB=2 ./provision.sh    # non-interactive
 #
 # Prompts are read from /dev/tty, so piping the script into bash works too.
 # Every step must succeed or the run aborts; progress goes to /var/log/provision.log.
@@ -44,7 +44,7 @@ APT=(apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-co
 
 #### prompts ##################################################################
 
-ask_yn() { # ask_yn VAR QUESTION DEFAULT
+ask() { # ask VAR QUESTION DEFAULT
 	local var=$1 question=$2 default=$3 answer=
 	[[ -n ${!var:-} ]] && return 0
 	if { exec 3</dev/tty; } 2>/dev/null; then
@@ -55,8 +55,14 @@ ask_yn() { # ask_yn VAR QUESTION DEFAULT
 	printf -v "$var" '%s' "${answer:-$default}"
 }
 
-ask_yn YN_SOURCES "update /etc/apt/sources.list from the fastest mirror?" n
-ask_yn YN_SWAP "create a 1 GiB swapfile?" n
+ask YN_SOURCES "update /etc/apt/sources.list from the fastest mirror?" n
+ask YN_SWAP "create a swapfile?" n
+if [[ ${YN_SWAP,,} == y* ]]; then
+	ask SWAP_GB "swapfile size in GiB" 1
+	if [[ ! $SWAP_GB =~ ^[0-9]+$ ]] || ((SWAP_GB <= 0)); then
+		die "SWAP_GB must be a positive integer, got '$SWAP_GB'"
+	fi
+fi
 
 #### locale ###################################################################
 
@@ -99,9 +105,9 @@ fi
 #### swap #####################################################################
 
 if [[ ${YN_SWAP,,} == y* ]]; then
-	log "creating swapfile"
 	if [[ ! -f /swapfile ]]; then
-		dd if=/dev/zero of=/swapfile bs=1M count=1024 status=progress
+		log "creating ${SWAP_GB} GiB swapfile"
+		dd if=/dev/zero of=/swapfile bs=1M count=$((SWAP_GB * 1024)) status=progress
 		chmod 0600 /swapfile
 		mkswap /swapfile
 	fi
