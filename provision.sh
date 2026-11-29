@@ -1,175 +1,234 @@
 #!/bin/bash
-
-
-echo "en_US.UTF-8 UTF-8" >> /etc/locale.gen 
-/usr/sbin/locale-gen
+#
+# Provision a bare Debian trixie host. Run as root, once, on a fresh image.
+#
+#   ./provision.sh                              # interactive
+#   YN_SOURCES=y YN_SWAP=y ./provision.sh       # non-interactive
+#
+# Prompts are read from /dev/tty, so piping the script into bash works too.
+# Every step must succeed or the run aborts; progress goes to /var/log/provision.log.
+set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
-DISTRIB=trixie
-LC_ALL="en_US.UTF-8"
+export APT_LISTCHANGES_FRONTEND=none
+
+log() { printf '>>> %s\n' "$*"; }
+die() { printf '!!! %s\n' "$*" >&2; exit 1; }
+
+# -f: fail (instead of writing an HTML error page) on 4xx/5xx
+fetch() { curl -fsSL --retry 3 --retry-delay 2 -o "$2" "$1"; }
+
+[[ ${EUID} -eq 0 ]] || die "must run as root"
+
+exec > >(tee -a /var/log/provision.log) 2>&1
+trap 'printf "!!! failed: line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+# shellcheck disable=SC1091
+. /etc/os-release
+DISTRIB=${VERSION_CODENAME:?}
+log "provisioning Debian $DISTRIB"
+
+# Never stop on a conffile question in a non-interactive run.
+APT=(apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+
+#### prompts ##################################################################
+
+ask_yn() { # ask_yn VAR QUESTION DEFAULT
+	local var=$1 question=$2 default=$3 answer=
+	[[ -n ${!var:-} ]] && return 0
+	if { exec 3</dev/tty; } 2>/dev/null; then
+		printf '%s [%s]: ' "$question" "$default" >&2
+		read -r answer <&3 || answer=
+		exec 3<&-
+	fi
+	printf -v "$var" '%s' "${answer:-$default}"
+}
+
+ask_yn YN_SOURCES "update /etc/apt/sources.list from the fastest mirror?" n
+ask_yn YN_SWAP "create a 1 GiB swapfile?" n
+
+#### locale ###################################################################
+
+sed -i -E 's/^# *en_US\.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
+locale-gen
+# PAM reads this for every session; the old /etc/profile exports only covered
+# interactive login shells.
+cat > /etc/default/locale <<'EOF'
 LANG="en_US.UTF-8"
+LC_ALL="en_US.UTF-8"
 LC_MESSAGES="en_US.UTF-8"
+EOF
 
+#### apt sources ##############################################################
 
-echo 'export LC_ALL="en_US.UTF-8"' >> /etc/profile
-echo 'export LANG="en_US.UTF-8"' >> /etc/profile
-echo 'export LC_MESSAGES="en_US.UTF-8"' >> /etc/profile
+if [[ ${YN_SOURCES,,} == y* ]]; then
+	log "rewriting apt sources (netselect-apt)"
+	"${APT[@]}" update
+	"${APT[@]}" install netselect-apt
 
-read -p "update sources.list? (y/n)? " yn_sources
-read -p "create swap? (y/n)? " yn_swap
+	( cd "$tmpdir" && netselect-apt -n "$DISTRIB" -o sources.list )
 
-if [ "yn_sources" = "y" ]; then
-  apt-get -y update
-  apt-get -y install netselect-apt
-  /usr/bin/netselect-apt -n $DISTRIB -o sources.list
-  sed -i 's/# deb http:\/\/security.debian.org/deb http:\/\/security.debian.org/g' sources.list
-  sed -i "s/stable\/updates/$DISTRIB\/updates/g" sources.list
-  mv /etc/apt/sources.list /etc/apt/sources.list.backup
-  mv sources.list /etc/apt/
+	# netselect-apt comments the security repo out for any suite other than
+	# "stable" and writes the pre-bullseye "stable/updates" path. Fix both.
+	sed -i -E "s@^# deb http://security\.debian\.org/ stable-security@deb http://security.debian.org/debian-security ${DISTRIB}-security@" "$tmpdir/sources.list"
+	grep -qE "^deb http://security\.debian\.org/debian-security ${DISTRIB}-security " "$tmpdir/sources.list" \
+		|| die "netselect-apt produced no ${DISTRIB}-security repo"
+
+	# Only one definition of the Debian suites may be active: bookworm+ images
+	# use the deb822 file, netselect-apt generates the classic format.
+	if [[ -f /etc/apt/sources.list ]]; then
+		mv /etc/apt/sources.list /etc/apt/sources.list.bak
+	fi
+	if [[ -f /etc/apt/sources.list.d/debian.sources ]]; then
+		mv /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/debian.sources.bak
+	fi
+	install -m 0644 "$tmpdir/sources.list" /etc/apt/sources.list
 fi
 
-# swap
-if [ "yn_swap" = "y" ]; then
-  dd if=/dev/zero of=/swapfile bs=1024 count=1M
-  chmod 0600 /swapfile
-  mkswap /swapfile
-  swapon /swapfile
-  echo " /swapfile       none    swap    sw      0       0" >> /etc/fstab
-  echo 10 | sudo tee /proc/sys/vm/swappiness
-  echo vm.swappiness = 10 | sudo tee -a /etc/sysctl.conf
+#### swap #####################################################################
+
+if [[ ${YN_SWAP,,} == y* ]]; then
+	log "creating swapfile"
+	if [[ ! -f /swapfile ]]; then
+		dd if=/dev/zero of=/swapfile bs=1M count=1024 status=progress
+		chmod 0600 /swapfile
+		mkswap /swapfile
+	fi
+	if ! swapon --show=NAME --noheadings | grep -qx /swapfile; then
+		swapon /swapfile
+	fi
+	grep -qE '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab \
+		|| printf '/swapfile none swap sw 0 0\n' >> /etc/fstab
+	printf 'vm.swappiness = 10\n' > /etc/sysctl.d/99-swap.conf
+	sysctl -q -w vm.swappiness=10
 fi
 
-apt-get -y update
-apt-get -y upgrade
-apt-get -y dist-upgrade
-apt-get install -y sudo ca-certificates curl gnupg
+#### shared memory ############################################################
 
-## SYSCTL ##
+# PostgreSQL has used mmap since 9.3 and ignores these, but keep them for
+# anything else that still attaches SysV shared memory.
+page_size=$(getconf PAGE_SIZE)
+phys_pages=$(getconf _PHYS_PAGES)
+shmall=$((phys_pages / 2))          # half of RAM, in pages
+shmmax=$((shmall * page_size))      # ... i.e. half of RAM, in bytes
+printf 'kernel.shmmax = %s\nkernel.shmall = %s\n' "$shmmax" "$shmall" \
+	> /etc/sysctl.d/99-postgresql.conf
+sysctl -q -p /etc/sysctl.d/99-postgresql.conf
 
-page_size=`getconf PAGE_SIZE`
-phys_pages=`getconf _PHYS_PAGES`
-shmall=`expr $phys_pages / 2`
-shmmax=`expr $shmall \* $page_size`
-echo "kernel.shmmax = $shmmax" >> /etc/sysctl.conf
-echo "kernel.shmall = $shmall" >> /etc/sysctl.conf
-sysctl -p
+#### packages #################################################################
 
-echo "Cmnd_Alias PROJECT_CMND = /usr/bin/supervisorctl status*, /usr/bin/supervisorctl restart*, /etc/init.d/nginx reload*" >> /etc/sudoers
-echo "# xxx ALL=(root) NOPASSWD: PROJECT_CMND" >> /etc/sudoers
-echo "# mbi ALL=NOPASSWD: /usr/bin/apt-get, /usr/bin/aptitude" >> /etc/sudoers
+log "updating package lists"
+"${APT[@]}" update
 
-# Remove apache
-apt-get remove  -y --purge libapache2-mod-php apache2  php mysql-common
-apt-get autoremove  -y
-apt-get purge
+log "upgrading"
+"${APT[@]}" full-upgrade
 
-apt-get -y  install build-essential
-apt-get -y  install nginx postgresql postgresql-client postgresql-contrib  apt-dater-host debian-goodies libffi-dev libssl-dev chrony supervisor redis-server
-# apt-get -y  install mcelog 
-pg_ctlcluster 17 main start
-    
-# Pyenv:
-apt-get -y  install make fail2ban libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev wget curl llvm libncurses5-dev libncursesw5-dev xz-utils tk-dev libffi-dev liblzma-dev  git
-apt-get -y  install librsync-dev lftp rsync net-tools
-apt-get -y  install libjpeg-dev libfreetype6-dev python3-dev python3-venv python3-pip git-core screen zsh vim gettext ncftp unzip ncurses-dev  ncurses-term
-# apt-get -y  install nodejs
-apt-get -y  install certbot python3-certbot-nginx
-apt-get -y  install restic
-apt-get -y  install bpytop
+log "removing apache/php"
+"${APT[@]}" purge libapache2-mod-php apache2 php mysql-common
+"${APT[@]}" autoremove
 
-# /usr/bin/npm install -g clean-css-cli
-mkdir /var/log/restic
+log "installing packages"
+# postgresql-contrib no longer exists in trixie: the contrib modules ship
+# inside postgresql-17.
+"${APT[@]}" install \
+	build-essential sudo ca-certificates curl wget git gnupg \
+	nginx postgresql postgresql-client apt-dater-host \
+	debian-goodies chrony supervisor redis-server fail2ban needrestart \
+	python3-systemd certbot python3-certbot-nginx restic bpytop \
+	libssl-dev libffi-dev zlib1g-dev libbz2-dev libreadline-dev \
+	libsqlite3-dev liblzma-dev llvm libncurses-dev xz-utils tk-dev make \
+	librsync-dev lftp rsync net-tools libjpeg-dev libfreetype-dev \
+	python3-dev python3-venv python3-pip screen zsh vim gettext ncftp \
+	unzip ncurses-term
 
-apt-get -y install apt-transport-https ca-certificates curl gnupg2 
-# sudo apt-get update
-# sudo apt-get install ca-certificates curl
-# sudo install -m 0755 -d /etc/apt/keyrings
-# sudo curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
-# sudo chmod a+r /etc/apt/keyrings/docker.asc
+# postgresql.service is only a meta unit; the cluster normally runs right after
+# the package install, but do not rely on it.
+systemctl enable --now postgresql
+if [[ $(pg_lsclusters -h | awk 'NR==1 {print $4}') != online ]]; then
+	read -r pg_ver pg_name _ < <(pg_lsclusters -h)
+	pg_ctlcluster "$pg_ver" "$pg_name" start
+fi
+install -d -m 0755 /var/log/restic
 
-# # Add the repository to Apt sources:
-# echo \
-#   "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian \
-#   $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
-#   sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
-# apt-get update
-# apt-get -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+#### sudo #####################################################################
 
+log "installing sudoers fragment"
+# Add the actual grants to this file, e.g.
+#   deploy ALL=(root) NOPASSWD: PROJECT_CMND
+cat > /etc/sudoers.d/project <<'EOF'
+Cmnd_Alias PROJECT_CMND = /usr/bin/supervisorctl status*, /usr/bin/supervisorctl restart*, /etc/init.d/nginx reload*
+EOF
+chmod 0440 /etc/sudoers.d/project
+visudo -cf /etc/sudoers.d/project
 
+#### nginx / certbot ##########################################################
 
-/etc/init.d/nginx stop
 rm -f /etc/nginx/sites-enabled/default
-systemctl enable nginx
-mkdir /var/tmp/letsencrypt-auto
+systemctl enable --now nginx
 
+# Reload nginx after a certificate renewal (revision-pinned gist).
+install -d -m 0755 /etc/letsencrypt/renewal-hooks/post
+fetch https://gist.githubusercontent.com/justinhartman/79c527076ce7cc740423eb92b5600d52/raw/5709ad0ff74d713b3ab26c6b7c8999f98838ff0a/01_nginx-reload-post-hook.sh \
+	/etc/letsencrypt/renewal-hooks/post/nginx-reload.sh
+chmod 0755 /etc/letsencrypt/renewal-hooks/post/nginx-reload.sh
 
-# Setup certbot nginx autoreload after update
-mkdir -p /etc/letsencrypt/renewal-hooks/post
-curl -s -o /etc/letsencrypt/renewal-hooks/post/nginx-reload.sh \
-  https://gist.githubusercontent.com/justinhartman/79c527076ce7cc740423eb92b5600d52/raw/5709ad0ff74d713b3ab26c6b7c8999f98838ff0a/01_nginx-reload-post-hook.sh 
-chmod a+x /etc/letsencrypt/renewal-hooks/post/nginx-reload.sh
+#### needrestart ##############################################################
 
-## Needrestart: restart daemons 
-mkdir -p /etc/needrestart/conf.d
-cat > /etc/needrestart/conf.d/apt-dater.conf <<'EO_CONF'
+install -d -m 0755 /etc/needrestart/conf.d
+cat > /etc/needrestart/conf.d/apt-dater.conf <<'EOF'
+# Restart services after library upgrades instead of prompting, and stop
+# needrestart from prompting about a pending kernel.
 $nrconf{restart} = 'a';
 $nrconf{kernelhints} = -1;
-EO_CONF
+EOF
 
-## VIMRC ##
-cat > vimrc <<EO_CONF
-runtime! debian.vim
+#### vim ######################################################################
+
+# /etc/vim/vimrc (package conffile) sources this at the end; leave it untouched.
+install -d -m 0755 /etc/vim
+cat > /etc/vim/vimrc.local <<'EOF'
 syntax on
 set background=dark
 if has("autocmd")
   au BufReadPost * if line("'\"") > 1 && line("'\"") <= line("$") | exe "normal! g'\"" | endif
-endif
-if has("autocmd")
   filetype plugin indent on
 endif
-set incsearch           " Incremental search
-if filereadable("/etc/vim/vimrc.local")
-  source /etc/vim/vimrc.local
-endif
+set incsearch
 set mouse-=a
-
-EO_CONF
-mv /etc/vim/vimrc /etc/vim/vimrc.bckup
-mv vimrc /etc/vim/vimrc
+EOF
 update-alternatives --set editor /usr/bin/vim.basic
 
-# skel content
-cd /etc/skel/
-curl -L https://raw.githubusercontent.com/cruncher/provision/trixie/dl/skel.tar.gz | tar xvfz -
+#### skeleton #################################################################
 
-# SSHD conf from https://wiki.mozilla.org/Security/Guidelines/OpenSSH
-cd
-cat > sshdconf <<EO_CONF
-# Supported HostKey algorithms by order of preference.
+log "installing /etc/skel"
+fetch https://raw.githubusercontent.com/cruncher/provision/trixie/dl/skel.tar.gz "$tmpdir/skel.tar.gz"
+tar -xzf "$tmpdir/skel.tar.gz" -C /etc/skel
+
+#### sshd #####################################################################
+
+log "hardening sshd"
+# The drop-in is included at the top of the stock sshd_config, and sshd keeps
+# the first value it sees, so these win without forking the package conffile.
+# That includes Subsystem: the stock definition comes later and is ignored, so
+# sftp file-access logging can be set here.
+install -d -m 0755 /etc/ssh/sshd_config.d
+cat > /etc/ssh/sshd_config.d/99-hardening.conf <<'EOF'
+# Based on https://wiki.mozilla.org/Security/Guidelines/OpenSSH and
+# https://www.ssh-audit.com/hardening_guides.html#debian_12
 HostKey /etc/ssh/ssh_host_ed25519_key
 HostKey /etc/ssh/ssh_host_rsa_key
 
-# Password based logins are disabled - only public key based logins are allowed.
+# Public key only, no root login.
 AuthenticationMethods publickey
- 
-# LogLevel VERBOSE logs user's key fingerprint on login. Needed to have a clear audit track of which key was using to log in.
+PermitRootLogin no
+
+# Log the key fingerprint and sftp file access.
 LogLevel VERBOSE
- 
-# Log sftp level file access (read/write/etc.) that would not be easily logged otherwise.
-Subsystem sftp  /usr/lib/openssh/sftp-server -f AUTHPRIV -l INFO
- 
-# Root login is not allowed for auditing reasons. This is because it's difficult to track which process belongs to which root user:
-#
-# On Linux, user sessions are tracking using a kernel-side session id, however, this session id is not recorded by OpenSSH.
-# Additionally, only tools such as systemd and auditd record the process session id.
-# On other OSes, the user session id is not necessarily recorded at all kernel-side.
-# Using regular users in combination with /bin/su or /usr/bin/sudo ensure a clear audit track.
-PermitRootLogin No
+Subsystem sftp /usr/lib/openssh/sftp-server -f AUTHPRIV -l INFO
 
-
-# Hardened:
-# https://www.ssh-audit.com/hardening_guides.html#debian_12
-#
 KexAlgorithms sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,gss-curve25519-sha256-,diffie-hellman-group16-sha512,gss-group16-sha512-,diffie-hellman-group18-sha512,diffie-hellman-group-exchange-sha256
 Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
 MACs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-128-etm@openssh.com
@@ -179,92 +238,125 @@ CASignatureAlgorithms sk-ssh-ed25519@openssh.com,ssh-ed25519,rsa-sha2-512,rsa-sh
 GSSAPIKexAlgorithms gss-curve25519-sha256-,gss-group16-sha512-
 HostbasedAcceptedAlgorithms sk-ssh-ed25519-cert-v01@openssh.com,ssh-ed25519-cert-v01@openssh.com,sk-ssh-ed25519@openssh.com,ssh-ed25519,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-256-cert-v01@openssh.com,rsa-sha2-256
 PubkeyAcceptedAlgorithms sk-ssh-ed25519-cert-v01@openssh.com,ssh-ed25519-cert-v01@openssh.com,sk-ssh-ed25519@openssh.com,ssh-ed25519,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-256-cert-v01@openssh.com,rsa-sha2-256
+EOF
 
-EO_CONF
-mv /etc/ssh/sshd_config /etc/ssh/sshd_config.orig
-mv sshdconf /etc/ssh/sshd_config
+# Generate host keys only when missing: replacing them breaks every client's
+# known_hosts.
+if [[ ! -f /etc/ssh/ssh_host_rsa_key ]]; then
+	ssh-keygen -q -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ''
+fi
+if [[ ! -f /etc/ssh/ssh_host_ed25519_key ]]; then
+	ssh-keygen -q -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N ''
+fi
 
-# sshd hardening from 
-# https://www.ssh-audit.com/hardening_guides.html#debian_12
-rm /etc/ssh/ssh_host_*
-ssh-keygen -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ""
-ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N "" 
-awk '$5 >= 3071' /etc/ssh/moduli > /etc/ssh/moduli.safe
-mv /etc/ssh/moduli.safe /etc/ssh/moduli
+awk '$5 >= 3071' /etc/ssh/moduli > "$tmpdir/moduli"
+install -m 0644 "$tmpdir/moduli" /etc/ssh/moduli
 
-/etc/init.d/ssh try-restart
+# Validate first: a broken config must never replace the running sshd.
+sshd -t
+# reload re-execs and keeps the session this script is running in
+if systemctl is-active --quiet ssh; then
+	systemctl reload ssh
+else
+	systemctl start ssh
+fi
 
+#### node_exporter ############################################################
 
+log "installing node_exporter"
+getent group prometheus >/dev/null || groupadd --system prometheus
+getent passwd prometheus >/dev/null \
+	|| useradd --system -g prometheus -s /usr/sbin/nologin prometheus
 
-# node exporter
-cd
-mkdir -p tmp_ne
-cd tmp_ne
-groupadd --system prometheus
-useradd -s /sbin/nologin --system -g prometheus prometheus
-curl -s https://api.github.com/repos/prometheus/node_exporter/releases/latest| grep browser_download_url|grep linux-amd64|cut -d '"' -f 4|wget -qi -
-tar -xvf node_exporter*.tar.gz
-cd  node_exporter*/
-cp node_exporter /usr/local/bin
-cd
-rm -rf tmp_ne
+case $(dpkg --print-architecture) in
+	amd64) ne_arch=amd64 ;;
+	arm64) ne_arch=arm64 ;;
+	armhf) ne_arch=armv7 ;;
+	i386) ne_arch=386 ;;
+	ppc64el) ne_arch=ppc64le ;;
+	s390x) ne_arch=s390x ;;
+	*) die "node_exporter: unsupported architecture" ;;
+esac
 
-cat >  /etc/systemd/system/node_exporter.service <<EO_CONF
+ne_tag=$(curl -fsSL https://api.github.com/repos/prometheus/node_exporter/releases/latest \
+	| sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+[[ -n $ne_tag ]] || die "node_exporter: could not resolve the latest release"
+ne_asset="node_exporter-${ne_tag#v}.linux-${ne_arch}"
+ne_base="https://github.com/prometheus/node_exporter/releases/download/${ne_tag}"
+
+fetch "$ne_base/${ne_asset}.tar.gz" "$tmpdir/${ne_asset}.tar.gz"
+fetch "$ne_base/sha256sums.txt" "$tmpdir/sha256sums.txt"
+( cd "$tmpdir" && grep -E "[[:space:]]${ne_asset}\.tar\.gz$" sha256sums.txt | sha256sum -c - )
+tar -xzf "$tmpdir/${ne_asset}.tar.gz" -C "$tmpdir"
+install -m 0755 "$tmpdir/${ne_asset}/node_exporter" /usr/local/bin/node_exporter
+
+cat > /etc/systemd/system/node_exporter.service <<'EOF'
 [Unit]
-Description=Node Exporter
+Description=Prometheus Node Exporter
 Wants=network-online.target
 After=network-online.target
 
 [Service]
+Type=simple
 User=prometheus
-ExecStart=/usr/local/bin/node_exporter
+Group=prometheus
+ExecStart=/usr/local/bin/node_exporter --web.listen-address=:9100
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
 
 [Install]
-WantedBy=default.target
-EO_CONF
+WantedBy=multi-user.target
+EOF
 
 systemctl daemon-reload
-systemctl start node_exporter
 systemctl enable node_exporter
+systemctl restart node_exporter
 
-# Fix debian 12 fail2ban
-cat > /etc/fail2ban/jail.local <<EO_CONF
+#### fail2ban #################################################################
+
+cat > /etc/fail2ban/jail.local <<'EOF'
 [DEFAULT]
-# Debian 12 has no log files, just journalctl
+# Debian 12+ has no log files, everything goes to the journal
 backend = systemd
 
-# "bantime" is the number of seconds that a host is banned.
+# banning after maxretry failures within findtime
 bantime  = 1h
-# "maxretry" is the number of failures before a host get banned.
 maxretry = 5
-# A host is banned if it has generated "maxretry" during the last "findtime"
-findtime  = 1h
+findtime = 1h
 
 [sshd]
 enabled = true
-EO_CONF
+EOF
 
-systemctl restart fail2ban.service
+fail2ban-client -t
+systemctl restart fail2ban
 
+#### user files ###############################################################
 
-cd
-curl -OL https://raw.github.com/cruncher/provision/trixie/user_add.sh
-chmod +x user_add.sh 
+log "fetching user_add.sh and backup.sh"
+fetch https://raw.githubusercontent.com/cruncher/provision/trixie/user_add.sh /root/user_add.sh
+fetch https://raw.githubusercontent.com/cruncher/provision/trixie/backup.sh /root/backup.sh
+chmod 0700 /root/user_add.sh /root/backup.sh
 
-cd
-mkdir -p .ssh
-touch .ssh/authorized_keys
-curl -L https://github.com/mbi.keys >> .ssh/authorized_keys
+# Root login is disabled; these keys only matter if it is re-enabled.
+install -d -m 0700 /root/.ssh
+{
+	if [[ -f /root/.ssh/authorized_keys ]]; then
+		cat /root/.ssh/authorized_keys
+	fi
+	curl -fsSL https://github.com/mbi.keys
+} | sort -u > "$tmpdir/authorized_keys"
+install -m 0600 "$tmpdir/authorized_keys" /root/.ssh/authorized_keys
 
-cd
-strings /dev/urandom | grep -o '[[:alnum:]]' | head -n 64 | tr -d '\n' > .restic-password
-chmod 400 .restic-password
-touch .restic-ignores
+# Keep an existing password: generating a new one orphans the restic repo.
+if [[ ! -s /root/.restic-password ]]; then
+	( umask 077; head -c 48 /dev/urandom | base64 | tr -d '\n' > /root/.restic-password )
+fi
+chmod 0400 /root/.restic-password
+if [[ ! -e /root/.restic-ignores ]]; then
+	install -m 0600 /dev/null /root/.restic-ignores
+fi
 
-curl -OL https://raw.githubusercontent.com/cruncher/provision/trixie/backup.sh
-chmod 700 backup.sh
-
-# clear
-echo "all done."
-hash -r
-ls
+log "all done"
