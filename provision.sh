@@ -7,6 +7,14 @@
 #
 # Prompts are read from /dev/tty, so piping the script into bash works too.
 # Every step must succeed or the run aborts; progress goes to /var/log/provision.log.
+
+# Requires bash: a plain `sh provision.sh` would die with a confusing
+# "EUID: parameter not set" at the first bashism.
+if [ -z "${BASH_VERSION:-}" ]; then
+	printf 'error: this script requires bash (bash provision.sh, or pipe it into bash)\n' >&2
+	exit 1
+fi
+
 set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
